@@ -21,6 +21,9 @@
 {{- fail "manager.nvkeController.endpoint must not contain a query or fragment" -}}
 {{- end -}}
 {{- if .Values.manager.nvkeController.tokenSecret.name -}}
+{{- if .Values.manager.nvkeController.serviceAccountTokenAudience -}}
+{{- fail "choose either manager.nvkeController.tokenSecret or manager.nvkeController.serviceAccountTokenAudience" -}}
+{{- end -}}
 {{- $_ := required "backend credentials require manager.nvkeController.tokenSecret.key" .Values.manager.nvkeController.tokenSecret.key -}}
 {{- end -}}
 {{- $mode := .Values.manager.stateAccess.mode -}}

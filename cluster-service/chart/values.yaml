@@ -26,6 +26,7 @@ manager:
   nodeSelector: {}
   nvkeController:
     endpoint: ""
+    serviceAccountTokenAudience: ""
     tokenSecret:
       key: token
       name: ""

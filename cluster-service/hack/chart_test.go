@@ -26,7 +26,11 @@ func renderChart(t *testing.T, values string) ([]unstructured.Unstructured, stri
 	return renderChartRelease(t, "cluster-service", values)
 }
 
-func renderChartRelease(t *testing.T, release, values string) ([]unstructured.Unstructured, string, error) {
+func renderChartRelease(
+	t *testing.T,
+	release, values string,
+	overlays ...string,
+) ([]unstructured.Unstructured, string, error) {
 	t.Helper()
 	var input map[string]any
 	if err := json.Unmarshal([]byte(values), &input); err != nil {
@@ -54,6 +58,13 @@ func renderChartRelease(t *testing.T, release, values string) ([]unstructured.Un
 		helm = "helm"
 	}
 	cmd := exec.Command(helm, "template", release, "../chart", "--namespace", "runtime", "-f", file)
+	for _, values := range overlays {
+		overlay := filepath.Join(t.TempDir(), "override.json")
+		if err := os.WriteFile(overlay, []byte(values), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd.Args = append(cmd.Args, "-f", overlay)
+	}
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return nil, string(output), err
@@ -421,6 +432,11 @@ func TestChartValidation(t *testing.T) {
 }`, "key"},
 		{`{"manager":{"nvkeController":{"endpoint":""}}}`, "manager.nvkeController.endpoint"},
 		{`{"manager":{"nvkeController":{"endpoint":"invalid"}}}`, "endpoint"},
+		{`{"manager":{"nvkeController":{
+			"endpoint":"https://backend.example.invalid",
+			"tokenSecret":{"name":"client"},
+			"serviceAccountTokenAudience":"backend"
+		}}}`, "choose either manager.nvkeController.tokenSecret or manager.nvkeController.serviceAccountTokenAudience"},
 		{`{
   "manager": {
     "infrastructureTemplateConfigMap": "infra",
@@ -601,8 +617,20 @@ func TestChartExamples(t *testing.T) {
 }
 
 func TestChartBackendCredentials(t *testing.T) {
-	for _, mode := range []string{"inCluster", "remote"} {
-		t.Run(mode, func(t *testing.T) {
+	const tokenSecret = `"tokenSecret":{"name":"backend-client","key":"bearer"}`
+	const audience = `"serviceAccountTokenAudience":"controller"`
+	for _, tc := range []struct {
+		name, stateAccess, credential string
+		overlays                      []string
+	}{
+		{"inCluster", "inCluster", tokenSecret, nil},
+		{"remote", "remote", tokenSecret, nil},
+		{"projected", "inCluster", audience, nil},
+		{"secret clears inherited audience", "inCluster", audience, []string{
+			`{"manager":{"nvkeController":{"serviceAccountTokenAudience":"",` + tokenSecret + `}}}`,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			values := fmt.Sprintf(`{
      "state":{"enabled":false},
      "manager":{
@@ -612,11 +640,11 @@ func TestChartBackendCredentials(t *testing.T) {
        "stateAccess":{"mode":%q,"kubeconfigSecret":{"name":"state-client","key":"config"}},
        "nvkeController":{
          "endpoint":"https://backend.example.invalid/api",
-         "tokenSecret":{"name":"backend-client","key":"bearer"}
+         %s
        }
      }
-   }`, mode)
-			objects, output, err := renderChart(t, values)
+   }`, tc.stateAccess, tc.credential)
+			objects, output, err := renderChartRelease(t, "cluster-service", values, tc.overlays...)
 			if err != nil {
 				t.Fatalf("%v\n%s", err, output)
 			}
@@ -646,7 +674,21 @@ func TestChartBackendCredentials(t *testing.T) {
 					continue
 				}
 				found = true
+				if tc.name == "projected" {
+					sources, _, err := unstructured.NestedSlice(v, "projected", "sources")
+					if err != nil || len(sources) != 1 {
+						t.Fatalf("expected one projected token source, got %v (%v)", sources, err)
+					}
+					token, _, _ := unstructured.NestedStringMap(sources[0].(map[string]any), "serviceAccountToken")
+					if token["audience"] != "controller" || token["path"] != "token" {
+						t.Fatalf("wrong token projection: %v", token)
+					}
+					continue
+				}
 				secret := v["secret"].(map[string]any)
+				if _, projected := v["projected"]; projected {
+					t.Fatalf("Secret credential also rendered a projected source: %v", v)
+				}
 				item := secret["items"].([]any)[0].(map[string]any)
 				if secret["secretName"] != "backend-client" || item["key"] != "bearer" || item["path"] != "token" {
 					t.Fatalf("wrong backend credential reference: %v", secret)
